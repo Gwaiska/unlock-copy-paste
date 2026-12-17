@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CopyFree 原型演示</title>
+<style>
+  body{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;margin:0;padding:16px;background:#f6f7f9;color:#1c1e21}
+  h1{font-size:20px;margin:4px 0} .sub{color:#666;font-size:13px;margin-bottom:14px;line-height:1.6}
+  .locked{background:#fff;border-radius:10px;padding:16px;box-shadow:0 1px 3px rgba(0,0,0,.08);
+    -webkit-user-select:none;user-select:none;line-height:1.8}
+  input{width:100%;box-sizing:border-box;padding:11px;border:1px solid #ccc;border-radius:8px;margin-top:12px;font-size:14px}
+  button{background:#1677ff;color:#fff;border:0;border-radius:8px;padding:12px 20px;font-size:15px;margin:16px 0;cursor:pointer}
+  #status{color:#0a7d2c;font-size:13px;line-height:1.6}
+  .note{color:#888;font-size:12px;margin-top:10px;line-height:1.6}
+</style>
+</head>
+<body>
+<h1>CopyFree 解除复制粘贴限制</h1>
+<div class="sub">下面这段文字被网页锁死了：不能选中、不能复制、右键没反应，下面的输入框也不能粘贴。先试着选一下，再点解锁按钮。</div>
+
+<div class="locked" id="article" oncopy="return false" oncontextmenu="return false" onselectstart="return false">
+  这是一段被禁止复制的文字。很多网站用 CSS 禁止选中、用脚本拦截复制和右键，
+  还在输入框里禁止粘贴，逼你手动打字。CopyFree 一键把这些限制全部解除，
+  让你恢复选中、复制、粘贴和右键菜单。
+</div>
+
+<input id="field" placeholder="这个输入框禁止粘贴，试试 Ctrl+V" onpaste="return false">
+
+<button id="unlock">一键解除限制</button>
+<div id="status"></div>
+<div class="note">原理：注入样式恢复文字选中，清除 oncopy/onpaste/oncontextmenu 等拦截处理器，
+并在捕获阶段拦截网页自己的取消逻辑。全部本地运行，不收集任何数据。</div>
+
+<script>
+// CopyFree - unlock copy / paste / right-click restrictions on a page.
+// Sites block copying in a handful of standard ways; this removes each:
+//   1. CSS user-select: none          -> injected override stylesheet
+//   2. oncopy/onpaste/oncut handlers  -> cleared on document + elements
+//   3. oncontextmenu / onselectstart / ondragstart -> cleared
+//   4. addEventListener blockers      -> capture-phase guard that stops
+//      the page's own handlers from cancelling copy/paste/menu events
+//   5. Ctrl+C / Ctrl+V keydown traps  -> guard lets the shortcut through
+//   6. Inputs with paste disabled     -> onpaste cleared, autocomplete on
+// Returns a report of what was found and removed.
+(function (global) {
+  'use strict';
+
+  var EVENTS = ['copy', 'paste', 'cut', 'contextmenu', 'selectstart', 'dragstart'];
+  var ATTRS = ['oncopy', 'onpaste', 'oncut', 'oncontextmenu', 'onselectstart', 'ondragstart', 'onkeydown'];
+
+  function unlock(doc) {
+    doc = doc || document;
+    var report = { css: false, handlers: 0, attrs: 0, inputs: 0, guard: false };
+
+    // 1. Force text selection back on, everywhere.
+    var style = doc.createElement('style');
+    style.id = 'copyfree-style';
+    style.textContent =
+      '*,*::before,*::after{-webkit-user-select:text!important;' +
+      '-moz-user-select:text!important;-ms-user-select:text!important;' +
+      'user-select:text!important;-webkit-touch-callout:default!important}';
+    (doc.head || doc.documentElement).appendChild(style);
+    report.css = true;
+
+    // 2 + 3. Clear inline handlers and attributes on every element.
+    var all = [doc.documentElement, doc.body].concat(
+      Array.prototype.slice.call(doc.querySelectorAll('*')));
+    all.forEach(function (el) {
+      if (!el) return;
+      EVENTS.forEach(function (ev) {
+        if (el['on' + ev]) { el['on' + ev] = null; report.handlers++; }
+      });
+      ATTRS.forEach(function (attr) {
+        if (el.hasAttribute && el.hasAttribute(attr)) {
+          el.removeAttribute(attr);
+          report.attrs++;
+        }
+      });
+    });
+    if (doc.oncopy) { doc.oncopy = null; report.handlers++; }
+    if (doc.onpaste) { doc.onpaste = null; report.handlers++; }
+    if (doc.oncontextmenu) { doc.oncontextmenu = null; report.handlers++; }
+    if (doc.onselectstart) { doc.onselectstart = null; report.handlers++; }
+
+    // 4 + 5. Capture-phase guard: run before the page's listeners and
+    // stop them from cancelling the event, without cancelling it ourselves.
+    if (!doc.__copyfreeGuard) {
+      doc.__copyfreeGuard = true;
+      EVENTS.forEach(function (ev) {
+        doc.addEventListener(ev, function (e) { e.stopPropagation(); }, true);
+      });
+      doc.addEventListener('keydown', function (e) {
+        var k = (e.key || '').toLowerCase();
+        if ((e.ctrlKey || e.metaKey) && (k === 'c' || k === 'v' || k === 'x' || k === 'a')) {
+          e.stopPropagation();
+        }
+      }, true);
+    }
+    report.guard = true;
+
+    // 6. Re-enable paste in form fields.
+    Array.prototype.forEach.call(
+      doc.querySelectorAll('input,textarea,[contenteditable]'),
+      function (el) {
+        if (el.onpaste) { el.onpaste = null; report.inputs++; }
+        if (el.hasAttribute && el.hasAttribute('onpaste')) {
+          el.removeAttribute('onpaste'); report.inputs++;
+        }
+      });
+
+    return report;
+  }
+
+  global.CopyFree = { unlock: unlock };
+})(typeof window !== 'undefined' ? window : this);
+
+document.addEventListener('copy', function (e) { e.preventDefault(); });
+document.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+document.getElementById('unlock').onclick = function () {
+  var r = CopyFree.unlock(document);
+  document.getElementById('status').textContent =
+    '已解除：清除事件处理器 ' + r.handlers + ' 个、限制属性 ' + r.attrs +
+    ' 个、恢复输入框粘贴 ' + r.inputs + ' 个。现在可以选中上面的文字复制了。';
+};
+</script>
+</body>
+</html>
